@@ -233,8 +233,7 @@ impl Eq for ProjectCreationModal {}
 impl ProjectCreationModal {
     /// Creates a new `ProjectCreationModal` initialized with configuration and working directory.
     pub fn new(config: &Config, cwd: &Path, default_template: Option<&str>) -> Self {
-        let mut templates: Vec<String> = config.templates.keys().cloned().collect();
-        templates.sort();
+        let templates = config.sorted_template_names();
 
         // The creation modal always starts in CreationStep::SelectTemplate regardless of template count,
         // ensuring consistent template selection, configuration review, and preview.
@@ -415,10 +414,23 @@ impl ProjectCreationModal {
         0
     }
 
+    /// Returns the visible body line count for the Step 1 preview pane, accounting for the
+    /// extra `Source:` header row displayed for local `./botai.toml` templates.
+    pub fn step1_preview_visible_lines(&self) -> usize {
+        let is_local = self
+            .selected_template()
+            .is_some_and(|tpl| self.config.is_local_template(tpl));
+        if is_local {
+            STEP1_PREVIEW_VISIBLE_LINES.saturating_sub(1)
+        } else {
+            STEP1_PREVIEW_VISIBLE_LINES
+        }
+    }
+
     /// Returns the maximum scroll offset for the Step 1 preview body.
     pub fn step1_preview_max_scroll(&self) -> usize {
         self.step1_preview_total_body_lines()
-            .saturating_sub(STEP1_PREVIEW_VISIBLE_LINES)
+            .saturating_sub(self.step1_preview_visible_lines())
     }
 
     /// Returns the currently selected agent CLI tool name.
@@ -1247,16 +1259,16 @@ impl ProjectCreationModal {
                             CreationModalAction::None
                         }
                         KeyCode::PageUp => {
-                            self.step1_preview_scroll_offset = self
-                                .step1_preview_scroll_offset
-                                .saturating_sub(STEP1_PREVIEW_VISIBLE_LINES);
+                            let page = self.step1_preview_visible_lines();
+                            self.step1_preview_scroll_offset =
+                                self.step1_preview_scroll_offset.saturating_sub(page);
                             CreationModalAction::None
                         }
                         KeyCode::PageDown => {
                             let max = self.step1_preview_max_scroll();
-                            self.step1_preview_scroll_offset = (self.step1_preview_scroll_offset
-                                + STEP1_PREVIEW_VISIBLE_LINES)
-                                .min(max);
+                            let page = self.step1_preview_visible_lines();
+                            self.step1_preview_scroll_offset =
+                                (self.step1_preview_scroll_offset + page).min(max);
                             CreationModalAction::None
                         }
                         KeyCode::Home => {
@@ -1730,8 +1742,9 @@ impl ProjectCreationModal {
             {
                 let tpl_name = &self.templates[tpl_idx];
                 let is_selected = match_i == self.selected_template_idx;
-                if is_selected {
-                    left_lines.push(Line::from(vec![
+                let is_local = self.config.is_local_template(tpl_name);
+                let mut spans = if is_selected {
+                    vec![
                         Span::styled(
                             " > ",
                             Style::default()
@@ -1744,13 +1757,24 @@ impl ProjectCreationModal {
                                 .fg(theme.selection_indicator)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                    ]));
+                    ]
                 } else {
-                    left_lines.push(Line::from(vec![
+                    vec![
                         Span::raw("   "),
                         Span::styled(tpl_name, Style::default().fg(theme.status_bar_fg)),
-                    ]));
+                    ]
+                };
+                if is_local {
+                    spans.push(Span::styled(
+                        " [local]",
+                        Style::default().fg(if is_selected {
+                            theme.key_hint
+                        } else {
+                            theme.input_placeholder
+                        }),
+                    ));
                 }
+                left_lines.push(Line::from(spans));
             }
         }
         let left_par = Paragraph::new(left_lines);
@@ -1778,14 +1802,18 @@ impl ProjectCreationModal {
 
         if let Some(tpl_name) = self.selected_template() {
             if let Some(tpl) = self.config.get_template(tpl_name) {
+                let is_local = self.config.is_local_template(tpl_name);
                 let preview_chunks = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(3), Constraint::Min(1)])
+                    .constraints([
+                        Constraint::Length(if is_local { 4 } else { 3 }),
+                        Constraint::Min(1),
+                    ])
                     .split(right_inner);
                 let header_area = preview_chunks[0];
                 let body_area = preview_chunks[1];
 
-                let pinned_header_lines = vec![
+                let mut pinned_header_lines = vec![
                     Line::from(vec![
                         Span::styled(
                             "Template: ",
@@ -1817,6 +1845,12 @@ impl ProjectCreationModal {
                         ),
                     ]),
                 ];
+                if is_local {
+                    pinned_header_lines.push(Line::from(vec![
+                        Span::styled("Source: ", Style::default().fg(theme.modal_label)),
+                        Span::styled("./botai.toml [local]", Style::default().fg(theme.key_hint)),
+                    ]));
+                }
                 let header_par = Paragraph::new(pinned_header_lines);
                 header_par.render(header_area, buf);
 
@@ -4939,5 +4973,195 @@ mod tests {
             .clone()
             .with_debounce_duration(Duration::from_millis(456));
         assert_ne!(modal, different_duration);
+    }
+
+    #[test]
+    fn test_local_templates_sort_before_global_in_modal() {
+        let global_toml = r#"
+            default_agent = "claude"
+            repos_dir = ".repos"
+            [templates.alpha]
+            repos = ["r1"]
+            [templates.middle]
+            repos = ["r2"]
+        "#;
+        let mut config = Config::load_from_str(global_toml).unwrap();
+        let local = crate::config::LocalTemplatesConfig::load_from_str(
+            r#"
+            [templates.zeta]
+            repos = ["r3"]
+            [templates.beta]
+            repos = ["r4"]
+            "#,
+        )
+        .unwrap();
+        config.merge_local_templates(local);
+
+        let temp_dir = TempDir::new().unwrap();
+        let modal = ProjectCreationModal::new(&config, temp_dir.path(), None);
+
+        assert_eq!(
+            modal.templates,
+            vec![
+                "beta".to_string(),
+                "zeta".to_string(),
+                "alpha".to_string(),
+                "middle".to_string(),
+            ]
+        );
+        assert_eq!(modal.selected_template(), Some("beta"));
+    }
+
+    #[test]
+    fn test_step1_renders_local_badges_and_source_for_local_template() {
+        let global_toml = r#"
+            default_agent = "claude"
+            repos_dir = ".repos"
+            [templates.alpha]
+            description = "Global Alpha"
+            repos = ["r1"]
+        "#;
+        let mut config = Config::load_from_str(global_toml).unwrap();
+        let local = crate::config::LocalTemplatesConfig::load_from_str(
+            r#"
+            [templates.zebra]
+            description = "Local Zebra"
+            repos = ["r2"]
+            "#,
+        )
+        .unwrap();
+        config.merge_local_templates(local);
+
+        let temp_dir = TempDir::new().unwrap();
+        let mut modal = ProjectCreationModal::new(&config, temp_dir.path(), None);
+        let area = Rect::new(0, 0, 80, 24);
+        let theme = Theme::default();
+
+        // 1. Local template ("zebra") is selected first
+        assert_eq!(modal.selected_template(), Some("zebra"));
+        let mut buf_local = Buffer::empty(area);
+        modal.render_modal(area, &mut buf_local, &theme);
+        let rows_local: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf_local[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let full_local = rows_local.join("\n");
+
+        assert!(
+            rows_local.iter().any(|r| r.contains("> zebra [local]")),
+            "Selected local template should display [local] badge in list:\n{full_local}"
+        );
+        assert!(
+            full_local.contains("Source: ./botai.toml [local]"),
+            "Preview pane should display local source line:\n{full_local}"
+        );
+
+        // 2. Select global template ("alpha")
+        modal.handle_key(key(KeyCode::Down));
+        assert_eq!(modal.selected_template(), Some("alpha"));
+        let mut buf_global = Buffer::empty(area);
+        modal.render_modal(area, &mut buf_global, &theme);
+        let rows_global: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf_global[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let full_global = rows_global.join("\n");
+
+        let selected_alpha_row = rows_global
+            .iter()
+            .find(|r| r.contains("> alpha"))
+            .expect("Selected global template row should be rendered");
+        assert!(
+            !selected_alpha_row.contains("[local]"),
+            "Global template list entry must not show [local]: {selected_alpha_row}"
+        );
+        assert!(
+            rows_global.iter().any(|r| r.contains("   zebra [local]")),
+            "Unselected local template in list should still show [local]:\n{full_global}"
+        );
+        assert!(
+            !full_global.contains("Source: ./botai.toml [local]"),
+            "Preview pane must omit local source line for global template:\n{full_global}"
+        );
+
+        // 3. Filter strictly to global template -> neither [local] nor Source line appears
+        for ch in "alpha".chars() {
+            modal.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(modal.selected_template(), Some("alpha"));
+        let mut buf_filtered = Buffer::empty(area);
+        modal.render_modal(area, &mut buf_filtered, &theme);
+        let full_filtered = buf_filtered
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(
+            !full_filtered.contains("[local]"),
+            "Filtered global-only view should omit [local] completely:\n{full_filtered}"
+        );
+        assert!(
+            !full_filtered.contains("Source: ./botai.toml [local]"),
+            "Filtered global-only view should omit local source line:\n{full_filtered}"
+        );
+    }
+
+    #[test]
+    fn test_step1_preview_max_scroll_accounts_for_local_source_row() {
+        let repos_toml = (1..=14)
+            .map(|i| format!("\"repo-{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let global_toml = format!(
+            r#"
+            default_agent = "claude"
+            repos_dir = ".repos"
+            [templates.global-14]
+            repos = [{repos_toml}]
+        "#
+        );
+        let mut config = Config::load_from_str(&global_toml).unwrap();
+        let local = crate::config::LocalTemplatesConfig::load_from_str(&format!(
+            r#"
+            [templates.local-14]
+            repos = [{repos_toml}]
+        "#
+        ))
+        .unwrap();
+        config.merge_local_templates(local);
+
+        let temp_dir = TempDir::new().unwrap();
+        let mut modal = ProjectCreationModal::new(&config, temp_dir.path(), None);
+
+        // Local template has 15 body lines (1 header + 14 repos) and 14 visible body rows
+        assert_eq!(modal.selected_template(), Some("local-14"));
+        assert_eq!(
+            modal.step1_preview_total_body_lines(),
+            STEP1_PREVIEW_VISIBLE_LINES
+        );
+        assert_eq!(
+            modal.step1_preview_visible_lines(),
+            STEP1_PREVIEW_VISIBLE_LINES - 1
+        );
+        assert_eq!(modal.step1_preview_max_scroll(), 1);
+
+        // Global template has 15 body lines and 15 visible body rows
+        modal.handle_key(key(KeyCode::Down));
+        assert_eq!(modal.selected_template(), Some("global-14"));
+        assert_eq!(
+            modal.step1_preview_total_body_lines(),
+            STEP1_PREVIEW_VISIBLE_LINES
+        );
+        assert_eq!(
+            modal.step1_preview_visible_lines(),
+            STEP1_PREVIEW_VISIBLE_LINES
+        );
+        assert_eq!(modal.step1_preview_max_scroll(), 0);
     }
 }

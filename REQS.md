@@ -15,6 +15,13 @@
 - **Declarative TOML Configuration**: Project templates and agent tool definitions are configured via a user configuration file:
   - Linux / macOS: `~/.config/botai/config.toml` (or `$XDG_CONFIG_HOME/botai/config.toml`)
   - Windows: `%APPDATA%\botai\config.toml`
+- **Local CWD Template File (`./botai.toml`)**:
+  - **Auto-Discovery**: `botai` automatically checks for a fixed `botai.toml` file in the exact current working directory (`CWD/botai.toml`, without walking parent directories) across all CLI subcommands and the TUI.
+  - **Strict Overlay Schema**: `botai.toml` uses `LocalTemplatesConfig` with `#[serde(deny_unknown_fields)]`, accepting only `[templates.<name>]` and optional `[repos.<name>]` using the same syntax as `config.toml`. Global-only settings (`repos_dir`, `default_agent`, `theme`, `[agents]`, `[update]`) and unknown keys are rejected with a parse error.
+  - **Merge & Override Precedence**: Entries from `./botai.toml` are merged onto the base configuration (`--config <FILE>`, global `config.toml`, or `Config::default()` if global config is absent). On duplicate `[templates.<name>]` or `[repos.<name>]` keys, `./botai.toml` replaces the global entry. When `--config <FILE>` points to the same file as `./botai.toml` (resolved via canonicalized path comparison), the local overlay pass is skipped so full `config.toml` files work without triggering `deny_unknown_fields`.
+  - **Error Handling & Dynamic Reload**: Invalid TOML or disallowed fields in `./botai.toml` fail fast on CLI/TUI startup with an error naming `botai.toml`. During TUI runtime, `TuiApp` and `DashboardState` track existence, modification time, and byte size (`FileStamp`) of `./botai.toml` alongside `config.toml`, dynamically reloading creates/edits/deletions on modal open and retaining the last valid configuration if `./botai.toml` becomes temporarily invalid.
+  - **Presentation & Ordering**: Templates originating from `./botai.toml` are sorted first (alphabetically among local templates, followed by global-only templates alphabetically) and tagged with `[local]` in `botai list` and the TUI Creation Modal (which also displays `Source: ./botai.toml [local]` in the Step 1 preview pane).
+  - **Scope of `botai init` / `botai edit`**: `botai init` and `botai edit` continue to target the global configuration file only.
 - **Central Repositories Directory (`repos_dir`)**:
   - Required global configuration field `repos_dir` specifying where remote repositories are cloned and cached.
   - Does not assume any implicit default directory; must be explicitly configured in `config.toml` (e.g. `repos_dir = "~/.local/share/botai/repos"` or `repos_dir = "~/code/repos"`).

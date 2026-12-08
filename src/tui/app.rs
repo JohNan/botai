@@ -26,7 +26,7 @@ use ratatui::{
     Terminal,
 };
 
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, FileStamp};
 use crate::notify::NotificationService;
 use crate::project::ProjectBuilder;
 use crate::session::{
@@ -75,6 +75,7 @@ pub struct TuiApp {
     pub config_path: Option<PathBuf>,
     pub config_last_modified: Option<std::time::SystemTime>,
     pub config_file_len: Option<u64>,
+    pub local_config_stamp: FileStamp,
     pub update_rx: Option<std::sync::mpsc::Receiver<UpdateStatus>>,
     pub update_notice: Option<String>,
 }
@@ -274,6 +275,8 @@ pub fn render_error_banner(exit_code: Option<u32>, area: Rect, buf: &mut Buffer,
 impl TuiApp {
     /// Creates a new `TuiApp` with the given registry.
     pub fn new(registry: SessionRegistry) -> Self {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let local_config_stamp = FileStamp::from_path(&Config::local_template_path(&cwd));
         Self {
             registry,
             notifier: NotificationService::new(true, Duration::from_secs(10)),
@@ -286,7 +289,7 @@ impl TuiApp {
             destroy_progress_modal: None,
             quit_modal: None,
             config: Config::default(),
-            cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            cwd,
             viewport_size: None,
             leader_active: false,
             showing_dashboard: false,
@@ -295,6 +298,7 @@ impl TuiApp {
             config_path: None,
             config_last_modified: None,
             config_file_len: None,
+            local_config_stamp,
             update_rx: None,
             update_notice: None,
         }
@@ -344,6 +348,9 @@ impl TuiApp {
             self.config_path = dashboard.config_path.clone();
             self.config_last_modified = dashboard.config_last_modified;
             self.config_file_len = dashboard.config_file_len;
+        }
+        if dashboard.cwd == self.cwd {
+            self.local_config_stamp = dashboard.local_config_stamp;
         }
         self.dashboard = Some(dashboard);
         self
@@ -445,54 +452,67 @@ impl TuiApp {
         self
     }
 
-    /// Reloads configuration from disk if a configuration file path is known and valid.
+    /// Reloads configuration from disk if the base config or local `./botai.toml` changed.
     /// Updates `self.config` and the dashboard's configuration/templates if active.
     pub fn reload_config(&mut self) -> Result<bool, ConfigError> {
         let path_opt = self
             .config_path
             .clone()
             .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_path.clone()));
+        let last_modified = self
+            .config_last_modified
+            .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_last_modified));
+        let last_len = self
+            .config_file_len
+            .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_file_len));
+        let prev_local_stamp = if self.local_config_stamp != FileStamp::default() {
+            self.local_config_stamp
+        } else {
+            self.dashboard
+                .as_ref()
+                .filter(|d| d.cwd == self.cwd)
+                .map(|d| d.local_config_stamp)
+                .unwrap_or(self.local_config_stamp)
+        };
 
-        if let Some(path) = path_opt {
-            if path.exists() {
-                let meta = std::fs::metadata(&path)?;
-                let curr_len = meta.len();
-                let last = self
-                    .config_last_modified
-                    .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_last_modified));
-                let last_len = self
-                    .config_file_len
-                    .or_else(|| self.dashboard.as_ref().and_then(|d| d.config_file_len));
-                if let (Some(last), Ok(curr)) = (last, meta.modified()) {
-                    if curr == last && last_len == Some(curr_len) {
-                        return Ok(false);
-                    }
-                }
-                let curr_mtime = meta.modified().ok();
-                self.config_last_modified = curr_mtime;
-                self.config_file_len = Some(curr_len);
-                let new_config = Config::load_from_file(&path)?;
-                if let Some(dashboard) = &mut self.dashboard {
-                    dashboard.config = new_config.clone();
-                    let mut templates: Vec<String> = new_config.templates.keys().cloned().collect();
-                    templates.sort();
-                    dashboard.templates = templates;
-                    dashboard.config_path = Some(path.clone());
-                    dashboard.config_last_modified = curr_mtime;
-                    dashboard.config_file_len = Some(curr_len);
-                }
-                self.config = new_config;
-                if self.config_path.is_none() {
-                    self.config_path = Some(path);
-                }
-                return Ok(true);
+        let prev_global = FileStamp::from_legacy(last_modified, last_len);
+        let Some(reloaded) = self.config.reload_if_changed(
+            path_opt.as_deref(),
+            prev_global,
+            &self.cwd,
+            prev_local_stamp,
+        )?
+        else {
+            return Ok(false);
+        };
+
+        if let Some(ref path) = path_opt {
+            self.config_last_modified = reloaded.global_stamp.modified;
+            self.config_file_len = reloaded.global_stamp.len;
+            if self.config_path.is_none() {
+                self.config_path = Some(path.clone());
             }
         }
-        Ok(false)
+        self.local_config_stamp = reloaded.local_stamp;
+        self.config = reloaded.config.clone();
+
+        if let Some(dashboard) = &mut self.dashboard {
+            dashboard.templates = reloaded.config.sorted_template_names();
+            dashboard.config = reloaded.config;
+            if let Some(ref path) = path_opt {
+                dashboard.config_path = Some(path.clone());
+                dashboard.config_last_modified = reloaded.global_stamp.modified;
+                dashboard.config_file_len = reloaded.global_stamp.len;
+            }
+            dashboard.local_config_stamp = reloaded.local_stamp;
+        }
+
+        Ok(true)
     }
 
     /// Sets the working directory on `TuiApp`.
     pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.local_config_stamp = FileStamp::from_path(&Config::local_template_path(&cwd));
         self.cwd = cwd;
         self
     }
@@ -1020,6 +1040,7 @@ impl TuiApp {
                 }
                 self.config_last_modified = dashboard.config_last_modified;
                 self.config_file_len = dashboard.config_file_len;
+                self.local_config_stamp = dashboard.local_config_stamp;
             }
             self.dashboard = Some(dashboard);
             self.handle_dashboard_action(action);

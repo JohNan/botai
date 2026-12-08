@@ -51,16 +51,19 @@ fn run(cli: Cli) -> Result<Option<UpdateConfig>> {
         other => other,
     };
 
+    let cwd = env::current_dir().context("Failed to get current working directory")?;
     let config_path = Config::resolve_path(cli.config.as_deref()).context(NO_CONFIG_DIR)?;
-    let config = if config_path.exists() {
+    let mut config = if config_path.exists() {
         Config::load_from_file(&config_path)
             .with_context(|| format!("Failed to load configuration from {config_path:?}"))?
     } else {
         Config::default()
     };
+    let local_loaded = config.load_and_merge_local_templates(Some(&config_path), &cwd)?;
+    let local_template_file = local_loaded.then(|| Config::local_template_path(&cwd));
 
     let result = match command {
-        None => run_default_dashboard(&config, &config_path),
+        None => run_default_dashboard(&config, &config_path, cwd),
         Some(Commands::Init { .. })
         | Some(Commands::Edit { .. })
         | Some(Commands::Update { .. }) => unreachable!(),
@@ -83,6 +86,8 @@ fn run(cli: Cli) -> Result<Option<UpdateConfig>> {
             )?;
             cmd_create(
                 &config,
+                &config_path,
+                cwd,
                 &template,
                 &project,
                 agent.as_deref(),
@@ -92,9 +97,11 @@ fn run(cli: Cli) -> Result<Option<UpdateConfig>> {
             )
         }
         Some(Commands::Sync { template }) => cmd_sync(&config, template.as_deref()),
-        Some(Commands::Attach { project }) => cmd_attach(&config, &project),
-        Some(Commands::List) => cmd_list(&config),
-        Some(Commands::Destroy { project, force }) => cmd_destroy(Some(&config), &project, force),
+        Some(Commands::Attach { project }) => cmd_attach(&config, &config_path, cwd, &project),
+        Some(Commands::List) => cmd_list(&config, &cwd, local_template_file.as_deref()),
+        Some(Commands::Destroy { project, force }) => {
+            cmd_destroy(Some(&config), &cwd, &project, force)
+        }
     };
     result.map(|()| Some(config.update))
 }
@@ -211,6 +218,7 @@ fn cmd_sync(config: &Config, template_filter: Option<&str>) -> Result<()> {
     println!("=== botai Repository Sync ===");
     println!("Central Repos Directory: {repos_dir:?}");
 
+    let sorted: Vec<String>;
     let templates_to_sync: Vec<&str> = match template_filter {
         Some(tpl_name) => {
             if !config.templates.contains_key(tpl_name) {
@@ -219,9 +227,8 @@ fn cmd_sync(config: &Config, template_filter: Option<&str>) -> Result<()> {
             vec![tpl_name]
         }
         None => {
-            let mut keys: Vec<&str> = config.templates.keys().map(|s| s.as_str()).collect();
-            keys.sort();
-            keys
+            sorted = config.sorted_template_names();
+            sorted.iter().map(String::as_str).collect()
         }
     };
 
@@ -263,8 +270,7 @@ fn cmd_sync(config: &Config, template_filter: Option<&str>) -> Result<()> {
 }
 
 /// Default action: launches interactive TUI dashboard / multiplexer.
-fn run_default_dashboard(config: &Config, config_path: &Path) -> Result<()> {
-    let cwd = env::current_dir().context("Failed to get current working directory")?;
+fn run_default_dashboard(config: &Config, config_path: &Path, cwd: PathBuf) -> Result<()> {
     let dashboard = DashboardState::from_env(config, &cwd).with_config_path(config_path);
     let registry = SessionRegistry::new();
     let mut app = TuiApp::new(registry)
@@ -279,8 +285,11 @@ fn run_default_dashboard(config: &Config, config_path: &Path) -> Result<()> {
 }
 
 /// `botai create <template> <project> [--agent <agent>] [--prompt <prompt>] [--include <repos>] [--exclude <repos>] [--all] [--attach]`
+#[allow(clippy::too_many_arguments)]
 fn cmd_create(
     config: &Config,
+    config_path: &Path,
+    cwd: PathBuf,
     template_name: &str,
     project_name: &str,
     agent_override: Option<&str>,
@@ -288,7 +297,6 @@ fn cmd_create(
     attach: bool,
     selected_repos: Vec<String>,
 ) -> Result<()> {
-    let cwd = env::current_dir().context("Failed to get current working directory")?;
     let (term_cols, term_rows) = terminal_viewport();
 
     let mut builder = ProjectBuilder::new(config.clone(), template_name, project_name)
@@ -352,12 +360,11 @@ fn cmd_create(
         .build(progress_sink)
         .with_context(|| format!("Failed to create project '{project_name}'"))?;
 
-    run_tui(config, cwd, ps, pty, vt)
+    run_tui(config, config_path, cwd, ps, pty, vt)
 }
 
 /// `botai attach <project>`
-fn cmd_attach(config: &Config, project_name: &str) -> Result<()> {
-    let cwd = env::current_dir().context("Failed to get current working directory")?;
+fn cmd_attach(config: &Config, config_path: &Path, cwd: PathBuf, project_name: &str) -> Result<()> {
     let project_dir = cwd.join(project_name);
 
     if !project_dir.exists() {
@@ -403,7 +410,7 @@ fn cmd_attach(config: &Config, project_name: &str) -> Result<()> {
         agent_name,
     );
 
-    run_tui(config, cwd, ps, pty, vt)
+    run_tui(config, config_path, cwd, ps, pty, vt)
 }
 
 /// Returns the terminal size available to a PTY session, reserving one row for the status bar.
@@ -416,6 +423,7 @@ fn terminal_viewport() -> (u16, u16) {
 /// Registers a single session and runs the TUI multiplexer until exit.
 fn run_tui(
     config: &Config,
+    config_path: &Path,
     cwd: PathBuf,
     ps: ProjectSession,
     pty: PtySession,
@@ -426,6 +434,7 @@ fn run_tui(
 
     let mut app = TuiApp::new(registry)
         .with_config(config.clone())
+        .with_config_path(config_path)
         .with_cwd(cwd)
         .with_update_check(botai::update::spawn_startup_check(&config.update));
     let mut stdout = io::stdout();
@@ -435,17 +444,27 @@ fn run_tui(
 }
 
 /// `botai list`
-fn cmd_list(config: &Config) -> Result<()> {
+fn cmd_list(config: &Config, cwd: &Path, local_template_path: Option<&Path>) -> Result<()> {
     println!("=== botai Configuration ===");
     println!("Default Agent: {}", config.default_agent);
     println!("Central Repos Directory: {:?}", config.resolved_repos_dir());
+    if let Some(local_path) = local_template_path {
+        println!("Local Template File: {local_path:?}");
+    }
 
     println!("\n=== Configured Templates ===");
     if config.templates.is_empty() {
         println!("  (None configured)");
     } else {
-        for (name, tpl) in &config.templates {
-            println!("- Template: {name}");
+        for name in config.sorted_template_names() {
+            let Some(tpl) = config.get_template(&name) else {
+                continue;
+            };
+            if config.is_local_template(&name) {
+                println!("- Template: {name} [local]");
+            } else {
+                println!("- Template: {name}");
+            }
             if let Some(desc) = &tpl.description {
                 println!("  Description: {desc}");
             }
@@ -453,7 +472,7 @@ fn cmd_list(config: &Config) -> Result<()> {
                 println!("  Default Agent: {agent}");
             }
             println!("  Repositories:");
-            match config.resolve_template_repos(name) {
+            match config.resolve_template_repos(&name) {
                 Ok(resolved) => {
                     for repo in resolved {
                         let status = if repo.exists_locally() {
@@ -484,9 +503,8 @@ fn cmd_list(config: &Config) -> Result<()> {
     }
 
     println!("\n=== Local Projects in CWD ===");
-    let cwd = env::current_dir()?;
     let mut found_projects = 0;
-    if let Ok(entries) = fs::read_dir(&cwd) {
+    if let Ok(entries) = fs::read_dir(cwd) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() && path.join("AGENTS.md").exists() {
@@ -503,8 +521,7 @@ fn cmd_list(config: &Config) -> Result<()> {
 }
 
 /// `botai destroy <project> [--force]`
-fn cmd_destroy(config: Option<&Config>, project_name: &str, force: bool) -> Result<()> {
-    let cwd = env::current_dir().context("Failed to get current working directory")?;
+fn cmd_destroy(config: Option<&Config>, cwd: &Path, project_name: &str, force: bool) -> Result<()> {
     let progress_sink = |event: botai::project::ProjectDestroyEvent| match event {
         botai::project::ProjectDestroyEvent::Step {
             current,
@@ -525,7 +542,7 @@ fn cmd_destroy(config: Option<&Config>, project_name: &str, force: bool) -> Resu
     };
     botai::project::destroy_project_workspace_with_progress(
         config,
-        &cwd,
+        cwd,
         project_name,
         force,
         progress_sink,

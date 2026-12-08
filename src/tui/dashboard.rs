@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Widget},
 };
 
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, FileStamp};
 use crate::session::SessionStatus;
 use crate::tui::creation_modal::{CreationModalAction, ProjectCreationModal};
 use crate::tui::modal_frame::{centered_modal, render_modal_frame};
@@ -76,6 +76,7 @@ pub struct DashboardState {
     pub config_path: Option<PathBuf>,
     pub config_last_modified: Option<std::time::SystemTime>,
     pub config_file_len: Option<u64>,
+    pub local_config_stamp: FileStamp,
 }
 
 impl DashboardState {
@@ -99,6 +100,7 @@ impl DashboardState {
         }
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let local_config_stamp = FileStamp::from_path(&Config::local_template_path(&cwd));
 
         Self {
             templates,
@@ -112,6 +114,7 @@ impl DashboardState {
             config_path: None,
             config_last_modified: None,
             config_file_len: None,
+            local_config_stamp,
         }
     }
 
@@ -139,6 +142,7 @@ impl DashboardState {
 
     /// Sets the working directory used by the dashboard.
     pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.local_config_stamp = FileStamp::from_path(&Config::local_template_path(&cwd));
         self.cwd = cwd;
         self
     }
@@ -163,36 +167,36 @@ impl DashboardState {
         }
         local_projects.sort();
 
-        let mut templates: Vec<String> = config.templates.keys().cloned().collect();
-        templates.sort();
+        let templates = config.sorted_template_names();
 
         Self::new(templates, local_projects)
             .with_config(config.clone())
             .with_cwd(cwd.to_path_buf())
     }
 
-    /// Reloads configuration from disk if a configuration file path is known and valid.
+    /// Reloads configuration from disk if the base config or local `./botai.toml` changed.
     /// Updates `self.config` and `self.templates` to reflect newly added or modified templates.
     pub fn reload_config(&mut self) -> Result<bool, ConfigError> {
-        if let Some(ref path) = self.config_path {
-            if path.exists() {
-                let meta = std::fs::metadata(path)?;
-                let curr_len = meta.len();
-                if let (Some(last), Ok(curr)) = (self.config_last_modified, meta.modified()) {
-                    if curr == last && self.config_file_len == Some(curr_len) {
-                        return Ok(false);
-                    }
-                }
-                self.config_last_modified = meta.modified().ok();
-                self.config_file_len = Some(curr_len);
-                self.config = Config::load_from_file(path)?;
-                let mut templates: Vec<String> = self.config.templates.keys().cloned().collect();
-                templates.sort();
-                self.templates = templates;
-                return Ok(true);
-            }
+        let prev_global = FileStamp::from_legacy(self.config_last_modified, self.config_file_len);
+        let Some(reloaded) = self.config.reload_if_changed(
+            self.config_path.as_deref(),
+            prev_global,
+            &self.cwd,
+            self.local_config_stamp,
+        )?
+        else {
+            return Ok(false);
+        };
+
+        self.config = reloaded.config;
+        self.templates = self.config.sorted_template_names();
+        if self.config_path.is_some() {
+            self.config_last_modified = reloaded.global_stamp.modified;
+            self.config_file_len = reloaded.global_stamp.len;
         }
-        Ok(false)
+        self.local_config_stamp = reloaded.local_stamp;
+
+        Ok(true)
     }
 
     /// Moves selection down to the next project item.

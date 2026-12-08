@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use thiserror::Error;
+
+/// Filename for an optional local template overlay in the current working directory.
+pub const LOCAL_TEMPLATE_FILENAME: &str = "botai.toml";
 
 use crate::tui::Theme;
 
@@ -48,6 +52,20 @@ pub enum ConfigError {
         command: String,
         #[source]
         source: std::io::Error,
+    },
+
+    #[error("Failed to read local template file '{path}': {source}")]
+    LocalTemplateRead {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("Failed to parse local template file '{path}': {source}")]
+    LocalTemplateParse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
     },
 }
 
@@ -552,6 +570,87 @@ fn default_theme() -> String {
     "tokyo-night".to_string()
 }
 
+/// Lightweight filesystem fingerprint for detecting file creation, modification, or deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileStamp {
+    pub exists: bool,
+    pub modified: Option<SystemTime>,
+    pub len: Option<u64>,
+}
+
+impl FileStamp {
+    /// Captures existence, modification time, and byte length for `path` (regular files only).
+    pub fn from_path(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Self {
+                exists: true,
+                modified: meta.modified().ok(),
+                len: Some(meta.len()),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    /// Reconstructs a `FileStamp` from legacy `(modified, len)` fields.
+    pub fn from_legacy(modified: Option<SystemTime>, len: Option<u64>) -> Self {
+        Self {
+            exists: len.is_some(),
+            modified,
+            len,
+        }
+    }
+}
+
+/// Result of a dynamic configuration reload covering both global config and `./botai.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadedConfig {
+    pub config: Config,
+    pub global_stamp: FileStamp,
+    pub local_stamp: FileStamp,
+}
+
+/// Returns true if two paths resolve to the same filesystem entry.
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    match (dunce::canonicalize(a), dunce::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// Local CWD template overlay (`./botai.toml`).
+///
+/// Strictly allows only `[repos]` and `[templates]`; global settings (`repos_dir`,
+/// `default_agent`, `theme`, `[agents]`, `[update]`) and unknown keys are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTemplatesConfig {
+    #[serde(default)]
+    pub repos: HashMap<String, RepoConfig>,
+    #[serde(default)]
+    pub templates: HashMap<String, TemplateConfig>,
+}
+
+impl LocalTemplatesConfig {
+    /// Parses a local template overlay from a TOML string.
+    pub fn load_from_str(s: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(s)
+    }
+
+    /// Loads and parses a local template overlay from a file path.
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let content =
+            std::fs::read_to_string(path).map_err(|source| ConfigError::LocalTemplateRead {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Self::load_from_str(&content).map_err(|source| ConfigError::LocalTemplateParse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
 /// Root configuration for botai.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -574,6 +673,9 @@ pub struct Config {
     /// Self update settings (`[update]`).
     #[serde(default)]
     pub update: UpdateConfig,
+    /// Template names loaded from or overridden by CWD `./botai.toml`.
+    #[serde(skip)]
+    pub local_templates: BTreeSet<String>,
 }
 
 /// `[update]` section controlling the startup update check.
@@ -624,6 +726,7 @@ impl Default for Config {
             agents: HashMap::new(),
             templates: HashMap::new(),
             update: UpdateConfig::default(),
+            local_templates: BTreeSet::new(),
         }
     }
 }
@@ -683,6 +786,127 @@ impl Config {
         config_override
             .map(Path::to_path_buf)
             .or_else(Self::default_path)
+    }
+
+    /// Returns the path to the optional CWD local template file (`./botai.toml`).
+    pub fn local_template_path(cwd: &Path) -> PathBuf {
+        cwd.join(LOCAL_TEMPLATE_FILENAME)
+    }
+
+    /// Returns `true` if `name` originated from or was overridden by CWD `./botai.toml`.
+    pub fn is_local_template(&self, name: &str) -> bool {
+        self.local_templates.contains(name)
+    }
+
+    /// Returns template names sorted with local (`./botai.toml`) templates first
+    /// (alphabetically within local), followed by global-only templates (alphabetically).
+    pub fn sorted_template_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.templates.keys().cloned().collect();
+        names.sort_by(|a, b| {
+            let a_local = self.is_local_template(a);
+            let b_local = self.is_local_template(b);
+            b_local.cmp(&a_local).then_with(|| a.cmp(b))
+        });
+        names
+    }
+
+    /// Merges a parsed [`LocalTemplatesConfig`] into `self`, replacing duplicate
+    /// repository or template keys and marking all merged templates as local.
+    pub fn merge_local_templates(&mut self, local: LocalTemplatesConfig) {
+        for (name, repo) in local.repos {
+            self.repos.insert(name, repo);
+        }
+        for (name, tpl) in local.templates {
+            self.local_templates.insert(name.clone());
+            self.templates.insert(name, tpl);
+        }
+    }
+
+    /// Auto-discovers and merges `cwd/botai.toml` if it is a regular file and is not the same
+    /// file as `base_config_path`. Returns `Ok(true)` if a local file was merged.
+    pub fn load_and_merge_local_templates(
+        &mut self,
+        base_config_path: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<bool, ConfigError> {
+        let local_path = Self::local_template_path(cwd);
+        if !local_path.is_file() {
+            return Ok(false);
+        }
+        if base_config_path.is_some_and(|base| paths_refer_to_same_file(base, &local_path)) {
+            return Ok(false);
+        }
+        let local = LocalTemplatesConfig::load_from_file(&local_path)?;
+        self.merge_local_templates(local);
+        Ok(true)
+    }
+
+    /// Loads base configuration from `base_config_path` (or [`Config::default`] if absent)
+    /// and overlays `cwd/botai.toml` if present.
+    pub fn load_with_local_templates(
+        base_config_path: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<Self, ConfigError> {
+        let mut config = match base_config_path {
+            Some(path) if path.exists() => Self::load_from_file(path)?,
+            _ => Self::default(),
+        };
+        config.load_and_merge_local_templates(base_config_path, cwd)?;
+        Ok(config)
+    }
+
+    /// Reloads global configuration and/or `./botai.toml` if either file stamp changed.
+    /// Returns `Ok(None)` when neither file changed on disk.
+    pub fn reload_if_changed(
+        &self,
+        base_config_path: Option<&Path>,
+        prev_global: FileStamp,
+        cwd: &Path,
+        prev_local: FileStamp,
+    ) -> Result<Option<ReloadedConfig>, ConfigError> {
+        let (curr_global, global_changed) = if let Some(path) = base_config_path {
+            let curr = FileStamp::from_path(path);
+            let changed = curr.exists != prev_global.exists
+                || (curr.exists
+                    && !(curr.modified.is_some()
+                        && curr.modified == prev_global.modified
+                        && curr.len == prev_global.len));
+            (curr, changed)
+        } else {
+            (FileStamp::default(), false)
+        };
+
+        let local_path = Self::local_template_path(cwd);
+        let skip_local =
+            base_config_path.is_some_and(|base| paths_refer_to_same_file(base, &local_path));
+        let curr_local = if skip_local {
+            FileStamp::default()
+        } else {
+            FileStamp::from_path(&local_path)
+        };
+        let local_changed = !skip_local && curr_local != prev_local;
+
+        if !global_changed && !local_changed {
+            return Ok(None);
+        }
+
+        let config = if base_config_path.is_some() {
+            Self::load_with_local_templates(base_config_path, cwd)?
+        } else {
+            let mut cfg = self.clone();
+            for key in &self.local_templates {
+                cfg.templates.remove(key);
+            }
+            cfg.local_templates.clear();
+            cfg.load_and_merge_local_templates(None, cwd)?;
+            cfg
+        };
+
+        Ok(Some(ReloadedConfig {
+            config,
+            global_stamp: curr_global,
+            local_stamp: curr_local,
+        }))
     }
 
     /// Resolves the effective central repository directory, respecting:
@@ -2373,5 +2597,226 @@ repos = [
         )
         .unwrap();
         assert!(!cfg.update.check_on_startup);
+    }
+
+    #[test]
+    fn test_local_templates_config_parses_valid_forms() {
+        let empty =
+            LocalTemplatesConfig::load_from_str("").expect("empty local config should parse");
+        assert!(empty.repos.is_empty());
+        assert!(empty.templates.is_empty());
+
+        let repos_only = LocalTemplatesConfig::load_from_str(
+            r#"
+[repos.shared]
+url = "https://github.com/example/shared.git"
+"#,
+        )
+        .expect("repos-only local config should parse");
+        assert_eq!(repos_only.repos.len(), 1);
+        assert!(repos_only.templates.is_empty());
+
+        let templates_only = LocalTemplatesConfig::load_from_str(
+            r#"
+[templates.local-dev]
+description = "Local service"
+repos = ["api"]
+"#,
+        )
+        .expect("templates-only local config should parse");
+        assert!(templates_only.repos.is_empty());
+        assert_eq!(templates_only.templates.len(), 1);
+
+        let full = LocalTemplatesConfig::load_from_str(
+            r#"
+[repos.api]
+url = "https://github.com/example/api.git"
+
+[templates.stack]
+description = "Full stack"
+default_agent = "claude"
+repos = ["api", { repo = "docs", default = false }]
+env = { PORT = "3000" }
+post_create = [["echo", "ready"]]
+pre_destroy = [["echo", "bye"]]
+"#,
+        )
+        .expect("full local config should parse");
+        assert_eq!(full.repos.len(), 1);
+        assert_eq!(full.templates.len(), 1);
+    }
+
+    #[test]
+    fn test_local_templates_config_rejects_unknown_and_global_fields() {
+        let disallowed = [
+            "repos_dir = \"/tmp/repos\"\n",
+            "default_agent = \"claude\"\n",
+            "theme = \"tokyo-night\"\n",
+            "[agents.claude]\ncommand = \"claude\"\n",
+            "[update]\ncheck_on_startup = false\n",
+            "[template.typo]\nrepos = []\n",
+            "unknown_top_level = 123\n",
+        ];
+
+        for raw in disallowed {
+            let err = LocalTemplatesConfig::load_from_str(raw)
+                .expect_err(&format!("Expected rejection for: {raw}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("unknown field"),
+                "Expected unknown field error for `{raw}`, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_merge_local_templates_overrides_and_tracks_provenance() {
+        let global_toml = r#"
+default_agent = "claude"
+repos_dir = "/tmp/repos"
+
+[repos.shared]
+url = "https://github.com/example/global-shared.git"
+
+[repos.global-only]
+url = "https://github.com/example/global-only.git"
+
+[templates.alpha]
+description = "Global alpha"
+repos = ["shared"]
+
+[templates.shared-tpl]
+description = "Global version"
+repos = ["global-only"]
+"#;
+        let mut config = Config::load_from_str(global_toml).unwrap();
+
+        let local_toml = r#"
+[repos.shared]
+url = "https://github.com/example/local-shared.git"
+
+[templates.shared-tpl]
+description = "Local override"
+repos = ["global-only", "shared"]
+
+[templates.zebra]
+description = "Local zebra"
+repos = ["global-only"]
+"#;
+        let local = LocalTemplatesConfig::load_from_str(local_toml).unwrap();
+        config.merge_local_templates(local);
+
+        assert_eq!(
+            config.repos.get("shared").and_then(|r| r.url.as_deref()),
+            Some("https://github.com/example/local-shared.git")
+        );
+        assert!(config.repos.contains_key("global-only"));
+
+        let shared_tpl = config.get_template("shared-tpl").unwrap();
+        assert_eq!(shared_tpl.description.as_deref(), Some("Local override"));
+        assert!(config.is_local_template("shared-tpl"));
+        assert!(config.is_local_template("zebra"));
+        assert!(!config.is_local_template("alpha"));
+
+        // Local templates sort first alphabetically, then global-only templates alphabetically
+        assert_eq!(
+            config.sorted_template_names(),
+            vec![
+                "shared-tpl".to_string(),
+                "zebra".to_string(),
+                "alpha".to_string()
+            ]
+        );
+
+        // Global template sees overridden CWD repo
+        let alpha_repos = config.resolve_template_repos("alpha").unwrap();
+        assert_eq!(
+            alpha_repos[0].clone_url.as_deref(),
+            Some("https://github.com/example/local-shared.git")
+        );
+
+        // CWD template can reference global repo
+        let zebra_repos = config.resolve_template_repos("zebra").unwrap();
+        assert_eq!(
+            zebra_repos[0].clone_url.as_deref(),
+            Some("https://github.com/example/global-only.git")
+        );
+    }
+
+    #[test]
+    fn test_load_with_local_templates_behavior_and_dedup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let global_path = cwd.join("global-config.toml");
+        let local_path = cwd.join("botai.toml");
+
+        std::fs::write(
+            &local_path,
+            r#"
+[templates.local-only]
+description = "From CWD"
+repos = []
+"#,
+        )
+        .unwrap();
+
+        // 1. Missing global config + existing ./botai.toml
+        let cfg_missing_global =
+            Config::load_with_local_templates(Some(&global_path), cwd).unwrap();
+        assert!(cfg_missing_global.is_local_template("local-only"));
+        assert_eq!(cfg_missing_global.default_agent, "claude");
+
+        // 2. Existing global config + existing ./botai.toml
+        std::fs::write(
+            &global_path,
+            r#"
+default_agent = "agy"
+repos_dir = "/tmp/repos"
+
+[templates.global-tpl]
+repos = []
+"#,
+        )
+        .unwrap();
+        let cfg_both = Config::load_with_local_templates(Some(&global_path), cwd).unwrap();
+        assert_eq!(cfg_both.default_agent, "agy");
+        assert_eq!(
+            cfg_both.sorted_template_names(),
+            vec!["local-only".to_string(), "global-tpl".to_string()]
+        );
+
+        // 3. --config ./botai.toml same-file deduplication must not apply deny_unknown_fields overlay
+        std::fs::write(
+            &local_path,
+            r#"
+default_agent = "agy"
+repos_dir = "/tmp/repos"
+
+[templates.direct]
+repos = []
+"#,
+        )
+        .unwrap();
+        let cfg_same = Config::load_with_local_templates(Some(&local_path), cwd).unwrap();
+        assert!(cfg_same.templates.contains_key("direct"));
+        assert!(!cfg_same.is_local_template("direct"));
+
+        // 4. Invalid ./botai.toml returns LocalTemplateParse naming botai.toml
+        std::fs::write(&local_path, "repos_dir = \"/disallowed\"\n").unwrap();
+        let err = Config::load_with_local_templates(Some(&global_path), cwd).unwrap_err();
+        assert!(matches!(err, ConfigError::LocalTemplateParse { .. }));
+        assert!(
+            err.to_string().contains("botai.toml"),
+            "Error should name botai.toml: {err}"
+        );
+
+        // 5. Directory named botai.toml/ is ignored rather than returning EISDIR
+        std::fs::remove_file(&local_path).unwrap();
+        std::fs::create_dir(&local_path).unwrap();
+        assert!(!FileStamp::from_path(&local_path).exists);
+        let mut cfg_dir = Config::default();
+        assert!(!cfg_dir
+            .load_and_merge_local_templates(Some(&global_path), cwd)
+            .unwrap());
     }
 }
